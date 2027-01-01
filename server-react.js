@@ -1,10 +1,13 @@
 // @description Opens a server reaction chooser from the React menu or /serverreact.
-// @version 1.0.1
+// @version 1.0.2
 // @platform desktop
 // @permissions discord
 
 (() => {
   const channelTypes = new Set([0, 2, 5, 10, 11, 12, 13]);
+  const maxChannelWorkers = 6;
+  const requestSpacingMs = 200;
+  const channelReactionSpacingMs = 700;
   const commonEmoji = ["👍", "❤️", "😂", "🎉", "🔥", "👀", "✅", "👋"];
   const customEmoji = /^(?:<a?:([\w]{2,32}):(\d{1,20})>|([\w]{2,32}):(\d{1,20}))$/;
   const snowflake = value => typeof value === "string" && /^\d{1,20}$/.test(value);
@@ -63,28 +66,31 @@
     });
   }
 
-  async function request(job, method, path) {
+  async function request(job, method, path, channel) {
     for (let attempt = 0; attempt < 4; attempt += 1) {
       while (!job.stopped) {
         const now = Date.now();
-        const due = Math.max(job.cooldown, job.nextRequest, method === "put" ? job.nextReaction : 0);
+        const due = Math.max(job.cooldown, job.nextRequest, channel?.cooldown ?? 0,
+          method === "put" ? channel.nextReaction : 0);
         if (due > now) {
           await pause(job, due - now);
           continue;
         }
-        job.nextRequest = now + 200;
-        if (method === "put") job.nextReaction = now + 900;
+        job.nextRequest = now + requestSpacingMs;
+        if (method === "put") channel.nextReaction = now + channelReactionSpacingMs;
         break;
       }
       if (job.stopped) return;
 
       const response = await phoenix.discord[method](path);
       if (response.status !== 429) return response;
-      let seconds;
-      try { seconds = response.json()?.retry_after; } catch { /* Use the fallback delay. */ }
+      let details;
+      try { details = response.json(); } catch { /* Pause the whole job when the scope is unavailable. */ }
+      const seconds = details?.retry_after;
       const wait = Number.isFinite(seconds) ? Math.max(1000, Math.ceil(seconds * 1000)) : 5000;
       if (wait > 3600000) throw new Error("Discord requested a rate-limit pause longer than an hour.");
-      job.cooldown = Math.max(job.cooldown, Date.now() + wait);
+      const limited = channel && details?.global === false ? channel : job;
+      limited.cooldown = Math.max(limited.cooldown, Date.now() + wait);
       showProgress(job, true);
     }
     throw new Error("Discord kept rate-limiting the job. It stopped after the last successful reaction.");
@@ -111,10 +117,12 @@
 
   async function reactInChannel(job, channelId) {
     const limit = 100;
+    const channel = { cooldown: 0, nextReaction: 0 };
     let before;
     let joinExistingOnly = false;
     while (!job.stopped) {
-      const response = await request(job, "get", `/channels/${channelId}/messages?limit=${limit}${before ? `&before=${before}` : ""}`);
+      const response = await request(job, "get",
+        `/channels/${channelId}/messages?limit=${limit}${before ? `&before=${before}` : ""}`, channel);
       if (!response || job.stopped) return;
       if (response.status === 400 || response.status === 403 || response.status === 404) {
         job.unavailable += 1;
@@ -139,7 +147,8 @@
           job.skipped += 1;
           continue;
         }
-        const result = await request(job, "put", `/channels/${channelId}/messages/${message.id}/reactions/${job.emoji.path}/@me`);
+        const result = await request(job, "put",
+          `/channels/${channelId}/messages/${message.id}/reactions/${job.emoji.path}/@me`, channel);
         if (!result) return;
         if (result.ok) {
           job.applied += 1;
@@ -213,7 +222,7 @@
         }
       }
 
-      await Promise.all(Array.from({ length: Math.min(3, ids.length) }, worker));
+      await Promise.all(Array.from({ length: Math.min(maxChannelWorkers, ids.length) }, worker));
     } catch (error) {
       job.error ??= error.message || "Could not start reacting.";
     } finally {
@@ -273,7 +282,7 @@
         closePicker();
         const job = {
           guildId: state.guildId, emoji, applied: 0, existing: 0, skipped: 0, unavailable: 0,
-          completed: 0, cooldown: 0, nextRequest: 0, nextReaction: 0, nextUpdate: 0, waiters: new Set(),
+          completed: 0, cooldown: 0, nextRequest: 0, nextUpdate: 0, waiters: new Set(),
         };
         activeJob = job;
         void run(job);
