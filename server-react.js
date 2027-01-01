@@ -1,5 +1,5 @@
 // @description Opens a server reaction chooser from the React menu or /serverreact.
-// @version 1.1.0
+// @version 1.1.1
 // @platform desktop
 // @permissions discord
 
@@ -12,6 +12,7 @@
   const minChannelSpacingMs = 120;
   const maxChannelSpacingMs = 3000;
   const messageJumpSpacingMs = 600;
+  const maxQueuedJumps = 80;
   const commonEmoji = ["👍", "❤️", "😂", "🎉", "🔥", "👀", "✅", "👋"];
   const customEmoji = /^(?:<a?:([\w]{2,32}):(\d{1,20})>|([\w]{2,32}):(\d{1,20}))$/;
   const snowflake = value => typeof value === "string" && /^\d{1,20}$/.test(value);
@@ -82,7 +83,7 @@
   }
 
   async function followMessages(job) {
-    job.following = true;
+    await Promise.resolve();
     try {
       while (job.tracking && !job.stopped && job.jumps.length) {
         const delay = job.nextJump - Date.now();
@@ -107,7 +108,7 @@
       phoenix.ui.toast("Track paused because Sunbird could not open a Discord message link.");
       showProgress(job, true);
     } finally {
-      job.following = false;
+      job.following = undefined;
     }
   }
 
@@ -115,7 +116,7 @@
     if (!job.tracking || job.stopped) return;
     return new Promise(done => {
       job.jumps.push({ target, done });
-      if (!job.following) void followMessages(job);
+      job.following ??= followMessages(job);
     });
   }
 
@@ -123,16 +124,42 @@
     return { type: "switch", title: "Track", description: "Jump to each newly reacted message in Discord.", value, onToggle };
   }
 
+  function waitForWrite(job, channel) {
+    return new Promise(resolve => {
+      const wake = () => {
+        job.waiters.delete(wake);
+        channel.writeWaiters.delete(wake);
+        resolve();
+      };
+      job.waiters.add(wake);
+      channel.writeWaiters.add(wake);
+    });
+  }
+
+  function markUnavailable(job, channel) {
+    if (channel.unavailable) return;
+    channel.unavailable = true;
+    job.unavailable += 1;
+    job.limitedChannels.delete(channel);
+    for (const wake of channel.writeWaiters) wake();
+  }
+
   async function request(job, method, path, channel, existingEmoji) {
     const writing = method === "put";
-    for (let attempt = 0; attempt < 4; attempt += 1) {
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
       while (!job.stopped) {
         if (channel?.unavailable || (writing && channel.joinExistingOnly && !existingEmoji)) return;
+        if (writing && channel.serial && channel.inFlight) {
+          await waitForWrite(job, channel);
+          continue;
+        }
         const now = Date.now();
         const due = Math.max(job.cooldown, job.nextRequest, channel?.cooldown ?? 0,
           writing ? channel.nextReaction : 0);
         if (due > now) {
-          await pause(job, due - now);
+          const cooling = job.cooldown > now || (channel?.cooldown ?? 0) > now;
+          await pause(job, cooling ? Math.min(1000, due - now) : due - now);
+          if (cooling && !job.stopped) showProgress(job);
           continue;
         }
         job.nextRequest = now + requestSpacingMs;
@@ -141,7 +168,37 @@
       }
       if (job.stopped) return;
 
-      const response = await phoenix.discord[method](path);
+      let response;
+      job.pendingRequests += 1;
+      if (writing) channel.inFlight += 1;
+      showProgress(job);
+      try {
+        response = await phoenix.discord[method](path);
+      } catch (error) {
+        if (job.stopped || channel?.unavailable) return;
+        if (!/timeout|no answer|network|too many plugin requests/i.test(error?.message ?? "")) throw error;
+        if (attempt === 4) {
+          if (!channel) throw error;
+          markUnavailable(job, channel);
+          return;
+        }
+        const wait = attempt * 1000;
+        if (channel) {
+          channel.cooldown = Math.max(channel.cooldown, Date.now() + wait);
+          channel.serial = true;
+          job.limitedChannels.add(channel);
+        } else {
+          job.cooldown = Math.max(job.cooldown, Date.now() + wait);
+        }
+        showProgress(job, true);
+        continue;
+      } finally {
+        job.pendingRequests -= 1;
+        if (writing) {
+          channel.inFlight -= 1;
+          for (const wake of channel.writeWaiters) wake();
+        }
+      }
       if (response.status !== 429) {
         if (writing && response.ok && Date.now() >= channel.cooldown) {
           channel.successes += 1;
@@ -152,6 +209,7 @@
         }
         return response;
       }
+      if (job.stopped || channel?.unavailable) return;
       let details;
       try { details = response.json(); } catch { /* Pause the whole job when the scope is unavailable. */ }
       const seconds = details?.retry_after;
@@ -159,9 +217,17 @@
       if (wait > 3600000) throw new Error("Discord requested a rate-limit pause longer than an hour.");
       const limited = channel && details?.global === false ? channel : job;
       limited.cooldown = Math.max(limited.cooldown, Date.now() + wait);
-      if (writing && limited === channel) {
-        channel.spacing = Math.min(maxChannelSpacingMs, Math.max(channel.spacing * 2, Math.min(wait, 2000)));
-        channel.successes = 0;
+      if (limited === channel) {
+        channel.serial = true;
+        job.limitedChannels.add(channel);
+        if (writing) {
+          channel.spacing = Math.min(maxChannelSpacingMs, Math.max(channel.spacing * 2, Math.min(wait, 2000)));
+          channel.successes = 0;
+        }
+        if (attempt === 4) {
+          markUnavailable(job, channel);
+          return;
+        }
       }
       showProgress(job, true);
     }
@@ -172,9 +238,24 @@
     const now = Date.now();
     if (!force && now < job.nextUpdate) return;
     job.nextUpdate = now + 500;
-    const status = job.stopped ? "Stopping…" : job.cooldown > now ? "Waiting for Discord’s rate limit…" :
-      job.total === undefined ? "Finding channels and active threads…" : job.priorityActive ? "Reacting in your current channel first…" :
-        `${job.completed} of ${job.total} conversations finished`;
+    const channelWaits = [];
+    for (const channel of job.limitedChannels) {
+      if (channel.cooldown > now) channelWaits.push(channel.cooldown - now);
+      else job.limitedChannels.delete(channel);
+    }
+    let status;
+    if (job.stopped) status = "Stopping…";
+    else if (job.cooldown > now) status = `Waiting for Discord · retry in ${Math.ceil((job.cooldown - now) / 1000)}s`;
+    else if (job.finishingTrack) status = `Reactions complete · ${job.jumps.length} Track jumps left`;
+    else if (job.total === undefined) status = "Finding channels and active threads…";
+    else if (job.priorityActive) status = "Reacting in your current channel first…";
+    else status = `${job.completed} of ${job.total} conversations finished`;
+
+    if (channelWaits.length && !job.stopped) {
+      status += `\n${channelWaits.length === 1 ? "A channel is" : `${channelWaits.length} channels are`} waiting to retry · ${Math.ceil(Math.min(...channelWaits) / 1000)}s`;
+    } else if (job.pendingRequests && !job.stopped) {
+      status += `\nWaiting on Discord · ${job.pendingRequests} in flight`;
+    }
     const sections = [{
       type: "text",
       text: `${status}\n${job.applied} reacted · ${job.existing} already reacted · ${job.skipped} messages skipped`,
@@ -218,7 +299,7 @@
       job.latest = { channelId: channel.id, messageId: message.id };
       showProgress(job);
       const jump = trackMessage(job, job.latest);
-      if (jump) await jump;
+      if (jump && job.jumps.length >= maxQueuedJumps) await jump;
       return;
     }
 
@@ -226,8 +307,7 @@
     try { code = result.json()?.code; } catch { /* A response may have no body. */ }
     if (code === 10014) throw new Error("Discord does not recognize this emoji for reactions.");
     if (code === 50083 || code === 10003 || code === 50001 || (result.status === 403 && reaction)) {
-      if (!channel.unavailable) job.unavailable += 1;
-      channel.unavailable = true;
+      markUnavailable(job, channel);
       return;
     }
     if (result.status === 403) channel.joinExistingOnly = true;
@@ -240,7 +320,10 @@
 
   async function reactInChannel(job, channelId) {
     const limit = 100;
-    const channel = { id: channelId, cooldown: 0, nextReaction: 0, spacing: initialChannelSpacingMs, successes: 0 };
+    const channel = {
+      id: channelId, cooldown: 0, nextReaction: 0, spacing: initialChannelSpacingMs, successes: 0,
+      inFlight: 0, writeWaiters: new Set(),
+    };
     let before;
     while (!job.stopped && !channel.unavailable) {
       const response = await request(job, "get",
@@ -288,7 +371,6 @@
         onClose: () => stop(job),
       });
       showProgress(job, true);
-
       const guild = `/guilds/${job.guildId}`;
       const channels = await request(job, "get", `${guild}/channels`);
       if (job.stopped) return;
@@ -331,6 +413,11 @@
       }
 
       await Promise.all(Array.from({ length: Math.min(maxChannelWorkers, ids.length) }, worker));
+      if (!job.stopped && job.following) {
+        job.finishingTrack = true;
+        showProgress(job, true);
+        await job.following;
+      }
     } catch (error) {
       job.error ??= error.message || "Could not start reacting.";
     } finally {
@@ -397,7 +484,7 @@
         const job = {
           guildId: state.guildId, firstChannelId, emoji, applied: 0, existing: 0, skipped: 0, unavailable: 0,
           completed: 0, cooldown: 0, nextRequest: 0, nextUpdate: 0, waiters: new Set(),
-          tracking: state.tracking, jumps: [], nextJump: 0,
+          tracking: state.tracking, jumps: [], nextJump: 0, pendingRequests: 0, limitedChannels: new Set(),
         };
         activeJob = job;
         void run(job);
