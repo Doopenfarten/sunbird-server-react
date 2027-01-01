@@ -1,5 +1,5 @@
-// @description Adds a React submenu to servers for applying an emoji across accessible message history.
-// @version 1.0.0
+// @description Opens a server reaction chooser from the React menu or /serverreact.
+// @version 1.0.1
 // @platform desktop
 // @permissions discord
 
@@ -13,6 +13,7 @@
   const emojiText = value => value.replace(/\uFE0F/g, "");
   let picker;
   let activeJob;
+  let session = 0;
 
   function parseEmoji(input, guildEmoji) {
     const text = input.trim();
@@ -40,6 +41,7 @@
   }
 
   function reset() {
+    session += 1;
     closePicker();
     if (activeJob) stop(activeJob);
   }
@@ -284,8 +286,7 @@
     if (picker === state) state.panel.update({ sections: pickerSections(state) });
   }
 
-  async function openPicker(ctx) {
-    const guildId = ctx.guildId ?? ctx.id;
+  async function openPicker(guildId) {
     if (!snowflake(guildId)) return;
     if (activeJob) {
       phoenix.ui.toast("A server reaction job is already running.");
@@ -311,27 +312,63 @@
     } catch { /* The Unicode and paste controls remain usable. */ }
   }
 
-  if (typeof phoenix.ui.addMenuAction === "function" && typeof phoenix.ui.showFloatingPanel === "function") {
-    phoenix.ui.addMenuAction({
-      target: "guild",
-      label: "React",
-      children: [{
-        label: "Choose emoji…",
-        onPress(ctx) {
-          void openPicker(ctx).catch(() => phoenix.ui.toast("Could not open the reaction chooser."));
-        },
-      }, {
-        label: "Stop reacting",
-        visible: ctx => Boolean(activeJob && activeJob.guildId === (ctx.guildId ?? ctx.id)),
-        onPress(ctx) {
-          if (activeJob?.guildId === (ctx.guildId ?? ctx.id)) {
-            stop(activeJob);
-            showProgress(activeJob, true);
-          }
-        },
-      }],
-    });
-  } else {
-    phoenix.log.warn("Server React requires Sunbird’s desktop server menu and floating panel APIs.");
+  async function openFromChannel(ctx) {
+    const currentSession = session;
+    if (!snowflake(ctx.channelId)) {
+      ctx.reply("Run /serverreact in a server channel.");
+      return;
+    }
+    if (activeJob) {
+      phoenix.ui.toast("A server reaction job is already running.");
+      return;
+    }
+
+    const here = phoenix.here?.();
+    let guildId = here?.channelId === ctx.channelId ? here.guildId : undefined;
+    if (!snowflake(guildId)) {
+      const response = await phoenix.discord.get(`/channels/${ctx.channelId}`);
+      if (currentSession !== session) return;
+      if (!response.ok) throw new Error("Sunbird could not look up this channel’s server.");
+      guildId = response.json()?.guild_id;
+    }
+    if (!snowflake(guildId)) {
+      ctx.reply("Run /serverreact in a server channel.");
+      return;
+    }
+    await openPicker(guildId);
+  }
+
+  phoenix.commands.register({
+    name: "serverreact",
+    description: "Open the reaction chooser for the current server",
+    execute(_args, ctx) {
+      void openFromChannel(ctx).catch(error => phoenix.ui.toast(error.message || "Could not open the reaction chooser."));
+    },
+  });
+
+  if (typeof phoenix.ui.addMenuAction === "function") {
+    try {
+      phoenix.ui.addMenuAction({
+        target: "guild",
+        label: "React",
+        children: [{
+          label: "Choose emoji…",
+          onPress(ctx) {
+            void openPicker(ctx.guildId ?? ctx.id).catch(() => phoenix.ui.toast("Could not open the reaction chooser."));
+          },
+        }, {
+          label: "Stop reacting",
+          visible: ctx => Boolean(activeJob && activeJob.guildId === (ctx.guildId ?? ctx.id)),
+          onPress(ctx) {
+            if (activeJob?.guildId === (ctx.guildId ?? ctx.id)) {
+              stop(activeJob);
+              showProgress(activeJob, true);
+            }
+          },
+        }],
+      });
+    } catch {
+      phoenix.log.warn("Server React could not register its server menu. Use /serverreact in a server channel.");
+    }
   }
 })();
