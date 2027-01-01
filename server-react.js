@@ -1,19 +1,24 @@
 // @description Opens a server reaction chooser from the React menu or /serverreact.
-// @version 1.0.2
+// @version 1.1.0
 // @platform desktop
 // @permissions discord
 
 (() => {
   const channelTypes = new Set([0, 2, 5, 10, 11, 12, 13]);
   const maxChannelWorkers = 6;
-  const requestSpacingMs = 200;
-  const channelReactionSpacingMs = 700;
+  const maxReactionWorkers = 3;
+  const requestSpacingMs = 100;
+  const initialChannelSpacingMs = 300;
+  const minChannelSpacingMs = 120;
+  const maxChannelSpacingMs = 3000;
+  const messageJumpSpacingMs = 600;
   const commonEmoji = ["👍", "❤️", "😂", "🎉", "🔥", "👀", "✅", "👋"];
   const customEmoji = /^(?:<a?:([\w]{2,32}):(\d{1,20})>|([\w]{2,32}):(\d{1,20}))$/;
   const snowflake = value => typeof value === "string" && /^\d{1,20}$/.test(value);
   const emojiComponent = /^(?:\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)(?:[\u{E0020}-\u{E007E}]+\u{E007F})?$/u;
   const flagOrKeycap = /^(?:\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3)$/u;
   const emojiText = value => value.replace(/\uFE0F/g, "");
+  const canTrack = typeof phoenix.ui.openUrl === "function";
   let picker;
   let activeJob;
   let session = 0;
@@ -40,7 +45,13 @@
 
   function stop(job) {
     job.stopped = true;
+    clearJumps(job);
     for (const wake of job.waiters) wake();
+  }
+
+  function fail(job, error) {
+    job.error ??= error.message || "A Discord request failed.";
+    stop(job);
   }
 
   function reset() {
@@ -66,24 +77,81 @@
     });
   }
 
-  async function request(job, method, path, channel) {
+  function clearJumps(job) {
+    for (const jump of job.jumps.splice(0)) jump.done();
+  }
+
+  async function followMessages(job) {
+    job.following = true;
+    try {
+      while (job.tracking && !job.stopped && job.jumps.length) {
+        const delay = job.nextJump - Date.now();
+        if (delay > 0) {
+          await pause(job, delay);
+          continue;
+        }
+
+        const { target, done } = job.jumps.shift();
+        try {
+          phoenix.ui.openUrl(`discord://-/channels/${job.guildId}/${target.channelId}/${target.messageId}`);
+          job.lastJump = target;
+          job.nextJump = Date.now() + messageJumpSpacingMs;
+        } finally {
+          done();
+        }
+      }
+    } catch (error) {
+      job.tracking = false;
+      clearJumps(job);
+      phoenix.log.warn("Server React Track could not open a Discord message link.", error.message);
+      phoenix.ui.toast("Track paused because Sunbird could not open a Discord message link.");
+      showProgress(job, true);
+    } finally {
+      job.following = false;
+    }
+  }
+
+  function trackMessage(job, target) {
+    if (!job.tracking || job.stopped) return;
+    return new Promise(done => {
+      job.jumps.push({ target, done });
+      if (!job.following) void followMessages(job);
+    });
+  }
+
+  function trackSwitch(value, onToggle) {
+    return { type: "switch", title: "Track", description: "Jump to each newly reacted message in Discord.", value, onToggle };
+  }
+
+  async function request(job, method, path, channel, existingEmoji) {
+    const writing = method === "put";
     for (let attempt = 0; attempt < 4; attempt += 1) {
       while (!job.stopped) {
+        if (channel?.unavailable || (writing && channel.joinExistingOnly && !existingEmoji)) return;
         const now = Date.now();
         const due = Math.max(job.cooldown, job.nextRequest, channel?.cooldown ?? 0,
-          method === "put" ? channel.nextReaction : 0);
+          writing ? channel.nextReaction : 0);
         if (due > now) {
           await pause(job, due - now);
           continue;
         }
         job.nextRequest = now + requestSpacingMs;
-        if (method === "put") channel.nextReaction = now + channelReactionSpacingMs;
+        if (writing) channel.nextReaction = now + channel.spacing;
         break;
       }
       if (job.stopped) return;
 
       const response = await phoenix.discord[method](path);
-      if (response.status !== 429) return response;
+      if (response.status !== 429) {
+        if (writing && response.ok && Date.now() >= channel.cooldown) {
+          channel.successes += 1;
+          if (channel.successes === 4) {
+            channel.spacing = Math.max(minChannelSpacingMs, Math.floor(channel.spacing * 0.8));
+            channel.successes = 0;
+          }
+        }
+        return response;
+      }
       let details;
       try { details = response.json(); } catch { /* Pause the whole job when the scope is unavailable. */ }
       const seconds = details?.retry_after;
@@ -91,6 +159,10 @@
       if (wait > 3600000) throw new Error("Discord requested a rate-limit pause longer than an hour.");
       const limited = channel && details?.global === false ? channel : job;
       limited.cooldown = Math.max(limited.cooldown, Date.now() + wait);
+      if (writing && limited === channel) {
+        channel.spacing = Math.min(maxChannelSpacingMs, Math.max(channel.spacing * 2, Math.min(wait, 2000)));
+        channel.successes = 0;
+      }
       showProgress(job, true);
     }
     throw new Error("Discord kept rate-limiting the job. It stopped after the last successful reaction.");
@@ -101,11 +173,21 @@
     if (!force && now < job.nextUpdate) return;
     job.nextUpdate = now + 500;
     const status = job.stopped ? "Stopping…" : job.cooldown > now ? "Waiting for Discord’s rate limit…" :
-      job.total === undefined ? "Finding channels and active threads…" : `${job.completed} of ${job.total} conversations finished`;
-    job.panel?.update({ sections: [{
+      job.total === undefined ? "Finding channels and active threads…" : job.priorityActive ? "Reacting in your current channel first…" :
+        `${job.completed} of ${job.total} conversations finished`;
+    const sections = [{
       type: "text",
       text: `${status}\n${job.applied} reacted · ${job.existing} already reacted · ${job.skipped} messages skipped`,
-    }] });
+    }];
+    if (canTrack) sections.push(trackSwitch(job.tracking, enabled => {
+      if (job.stopped || activeJob !== job) return;
+      const wasTracking = job.tracking;
+      job.tracking = enabled;
+      if (!enabled) clearJumps(job);
+      if (enabled && !wasTracking && job.latest && job.latest !== job.lastJump) void trackMessage(job, job.latest);
+      showProgress(job, true);
+    }));
+    job.panel?.update({ sections });
   }
 
   function matchingReaction(message, emoji) {
@@ -115,12 +197,52 @@
         emojiText(reaction.emoji.name) === emojiText(emoji.name));
   }
 
+  async function reactToMessage(job, channel, message) {
+    if (!snowflake(message?.id) || (message.channel_id && message.channel_id !== channel.id)) {
+      job.skipped += 1;
+      return;
+    }
+    const reaction = matchingReaction(message, job.emoji);
+    if (reaction?.me) {
+      job.existing += 1;
+      return;
+    }
+    const result = await request(job, "put",
+      `/channels/${channel.id}/messages/${message.id}/reactions/${job.emoji.path}/@me`, channel, Boolean(reaction));
+    if (!result) {
+      if (!job.stopped && !channel.unavailable) job.skipped += 1;
+      return;
+    }
+    if (result.ok) {
+      job.applied += 1;
+      job.latest = { channelId: channel.id, messageId: message.id };
+      showProgress(job);
+      const jump = trackMessage(job, job.latest);
+      if (jump) await jump;
+      return;
+    }
+
+    let code;
+    try { code = result.json()?.code; } catch { /* A response may have no body. */ }
+    if (code === 10014) throw new Error("Discord does not recognize this emoji for reactions.");
+    if (code === 50083 || code === 10003 || code === 50001 || (result.status === 403 && reaction)) {
+      if (!channel.unavailable) job.unavailable += 1;
+      channel.unavailable = true;
+      return;
+    }
+    if (result.status === 403) channel.joinExistingOnly = true;
+    else if (result.status !== 400 && result.status !== 404) {
+      throw new Error(`Discord rejected a reaction (HTTP ${result.status}).`);
+    }
+    job.skipped += 1;
+    showProgress(job);
+  }
+
   async function reactInChannel(job, channelId) {
     const limit = 100;
-    const channel = { cooldown: 0, nextReaction: 0 };
+    const channel = { id: channelId, cooldown: 0, nextReaction: 0, spacing: initialChannelSpacingMs, successes: 0 };
     let before;
-    let joinExistingOnly = false;
-    while (!job.stopped) {
+    while (!job.stopped && !channel.unavailable) {
       const response = await request(job, "get",
         `/channels/${channelId}/messages?limit=${limit}${before ? `&before=${before}` : ""}`, channel);
       if (!response || job.stopped) return;
@@ -132,44 +254,20 @@
       const messages = response.json();
       if (!Array.isArray(messages)) throw new Error("Discord returned an unexpected message list.");
 
-      for (const message of messages) {
-        if (job.stopped) return;
-        if (!snowflake(message?.id) || (message.channel_id && message.channel_id !== channelId)) {
-          job.skipped += 1;
-          continue;
+      let nextMessage = 0;
+      async function reactWorker() {
+        try {
+          while (!job.stopped && !channel.unavailable && nextMessage < messages.length) {
+            const message = messages[nextMessage++];
+            await reactToMessage(job, channel, message);
+          }
+        } catch (error) {
+          fail(job, error);
         }
-        const reaction = matchingReaction(message, job.emoji);
-        if (reaction?.me) {
-          job.existing += 1;
-          continue;
-        }
-        if (joinExistingOnly && !reaction) {
-          job.skipped += 1;
-          continue;
-        }
-        const result = await request(job, "put",
-          `/channels/${channelId}/messages/${message.id}/reactions/${job.emoji.path}/@me`, channel);
-        if (!result) return;
-        if (result.ok) {
-          job.applied += 1;
-          showProgress(job);
-          continue;
-        }
-
-        let code;
-        try { code = result.json()?.code; } catch { /* A response may have no body. */ }
-        if (code === 10014) throw new Error("Discord does not recognize this emoji for reactions.");
-        if (code === 50083 || code === 10003 || code === 50001 || (result.status === 403 && reaction)) {
-          job.unavailable += 1;
-          return;
-        }
-        if (result.status === 403) joinExistingOnly = true;
-        else if (result.status !== 400 && result.status !== 404) {
-          throw new Error(`Discord rejected a reaction (HTTP ${result.status}).`);
-        }
-        job.skipped += 1;
-        showProgress(job);
       }
+
+      await Promise.all(Array.from({ length: Math.min(maxReactionWorkers, messages.length) }, reactWorker));
+      if (job.stopped || channel.unavailable) return;
 
       if (messages.length < limit) return;
       const next = messages.at(-1)?.id;
@@ -206,6 +304,17 @@
         snowflake(channel?.id) && channelTypes.has(channel.type) && !channel.thread_metadata?.archived &&
         (!channel.guild_id || channel.guild_id === job.guildId)).map(channel => channel.id))];
       job.total = ids.length;
+      const priorityIndex = ids.indexOf(job.firstChannelId);
+      if (priorityIndex !== -1) {
+        const [priorityChannel] = ids.splice(priorityIndex, 1);
+        job.priorityActive = true;
+        showProgress(job, true);
+        await reactInChannel(job, priorityChannel);
+        job.priorityActive = false;
+        if (job.stopped) return;
+        job.completed += 1;
+        showProgress(job, true);
+      }
       let next = 0;
 
       async function worker() {
@@ -217,8 +326,7 @@
             showProgress(job);
           }
         } catch (error) {
-          job.error ??= error.message || "A reaction request failed.";
-          stop(job);
+          fail(job, error);
         }
       }
 
@@ -226,9 +334,10 @@
     } catch (error) {
       job.error ??= error.message || "Could not start reacting.";
     } finally {
+      const status = job.error || (job.stopped ? "Stopped." : "Finished.");
+      stop(job);
       if (activeJob === job) activeJob = undefined;
       job.panel?.close();
-      const status = job.error || (job.stopped ? "Stopped." : "Finished.");
       const skips = job.unavailable ? ` ${job.unavailable} unavailable conversations.` : "";
       const threads = job.threadsMissing ? " Discord did not return active threads." : "";
       phoenix.ui.toast(`${status} ${job.applied} reacted, ${job.existing} already reacted, ${job.skipped} skipped.${skips}${threads}`);
@@ -269,6 +378,7 @@
         },
       });
     }
+    if (canTrack) sections.push(trackSwitch(state.tracking, enabled => { state.tracking = enabled; }));
     sections.push({ type: "buttons", buttons: [{
       label: "Start reacting",
       primary: true,
@@ -279,10 +389,15 @@
           phoenix.ui.toast("Choose or paste one emoji.");
           return;
         }
+        const here = phoenix.here?.();
+        let firstChannelId;
+        if (here?.guildId === state.guildId) firstChannelId = here.channelId;
+        else if (!here?.channelId || here.channelId === state.channelId) firstChannelId = state.channelId;
         closePicker();
         const job = {
-          guildId: state.guildId, emoji, applied: 0, existing: 0, skipped: 0, unavailable: 0,
+          guildId: state.guildId, firstChannelId, emoji, applied: 0, existing: 0, skipped: 0, unavailable: 0,
           completed: 0, cooldown: 0, nextRequest: 0, nextUpdate: 0, waiters: new Set(),
+          tracking: state.tracking, jumps: [], nextJump: 0,
         };
         activeJob = job;
         void run(job);
@@ -295,7 +410,7 @@
     if (picker === state) state.panel.update({ sections: pickerSections(state) });
   }
 
-  async function openPicker(guildId) {
+  async function openPicker(guildId, channelId) {
     if (!snowflake(guildId)) return;
     if (activeJob) {
       phoenix.ui.toast("A server reaction job is already running.");
@@ -303,7 +418,7 @@
     }
 
     closePicker();
-    const state = { guildId, emoji: "", selected: "", guildEmoji: [] };
+    const state = { guildId, channelId, emoji: "", selected: "", guildEmoji: [], tracking: false };
     state.panel = phoenix.ui.showFloatingPanel({
       title: "React to server",
       width: 420,
@@ -344,7 +459,7 @@
       ctx.reply("Run /serverreact in a server channel.");
       return;
     }
-    await openPicker(guildId);
+    await openPicker(guildId, ctx.channelId);
   }
 
   phoenix.commands.register({
