@@ -1,0 +1,337 @@
+// @description Adds a React submenu to servers for applying an emoji across accessible message history.
+// @version 1.0.0
+// @platform desktop
+// @permissions discord
+
+(() => {
+  const channelTypes = new Set([0, 2, 5, 10, 11, 12, 13]);
+  const commonEmoji = ["👍", "❤️", "😂", "🎉", "🔥", "👀", "✅", "👋"];
+  const customEmoji = /^(?:<a?:([\w]{2,32}):(\d{1,20})>|([\w]{2,32}):(\d{1,20}))$/;
+  const snowflake = value => typeof value === "string" && /^\d{1,20}$/.test(value);
+  const emojiComponent = /^(?:\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)(?:[\u{E0020}-\u{E007E}]+\u{E007F})?$/u;
+  const flagOrKeycap = /^(?:\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3)$/u;
+  const emojiText = value => value.replace(/\uFE0F/g, "");
+  let picker;
+  let activeJob;
+
+  function parseEmoji(input, guildEmoji) {
+    const text = input.trim();
+    const custom = customEmoji.exec(text);
+    if (custom) {
+      const name = custom[1] ?? custom[3];
+      const id = custom[2] ?? custom[4];
+      return { id, name, label: `:${name}:`, path: encodeURIComponent(`${name}:${id}`) };
+    }
+    const named = guildEmoji.find(emoji => `:${emoji.name}:` === text);
+    if (named) return parseEmoji(`${named.name}:${named.id}`, []);
+    if (text.length > 64 || !(flagOrKeycap.test(text) || text.split("\u200D").every(part => emojiComponent.test(part)))) return;
+    return { name: text, label: text, path: encodeURIComponent(text) };
+  }
+
+  function closePicker() {
+    const panel = picker?.panel;
+    picker = undefined;
+    panel?.close();
+  }
+
+  function stop(job) {
+    job.stopped = true;
+    for (const wake of job.waiters) wake();
+  }
+
+  function reset() {
+    closePicker();
+    if (activeJob) stop(activeJob);
+  }
+
+  phoenix.onUnload(reset);
+  phoenix.onAccountSwitch?.(reset);
+
+  function pause(job, milliseconds) {
+    return new Promise((resolve, reject) => {
+      const wake = () => {
+        job.waiters.delete(wake);
+        resolve();
+      };
+      job.waiters.add(wake);
+      phoenix.sleep(milliseconds).then(wake, error => {
+        job.waiters.delete(wake);
+        reject(error);
+      });
+    });
+  }
+
+  async function request(job, method, path) {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      while (!job.stopped) {
+        const now = Date.now();
+        const due = Math.max(job.cooldown, job.nextRequest, method === "put" ? job.nextReaction : 0);
+        if (due > now) {
+          await pause(job, due - now);
+          continue;
+        }
+        job.nextRequest = now + 200;
+        if (method === "put") job.nextReaction = now + 900;
+        break;
+      }
+      if (job.stopped) return;
+
+      const response = await phoenix.discord[method](path);
+      if (response.status !== 429) return response;
+      let seconds;
+      try { seconds = response.json()?.retry_after; } catch { /* Use the fallback delay. */ }
+      const wait = Number.isFinite(seconds) ? Math.max(1000, Math.ceil(seconds * 1000)) : 5000;
+      if (wait > 3600000) throw new Error("Discord requested a rate-limit pause longer than an hour.");
+      job.cooldown = Math.max(job.cooldown, Date.now() + wait);
+      showProgress(job, true);
+    }
+    throw new Error("Discord kept rate-limiting the job. It stopped after the last successful reaction.");
+  }
+
+  function showProgress(job, force = false) {
+    const now = Date.now();
+    if (!force && now < job.nextUpdate) return;
+    job.nextUpdate = now + 500;
+    const status = job.stopped ? "Stopping…" : job.cooldown > now ? "Waiting for Discord’s rate limit…" :
+      job.total === undefined ? "Finding channels and active threads…" : `${job.completed} of ${job.total} conversations finished`;
+    job.panel?.update({ sections: [{
+      type: "text",
+      text: `${status}\n${job.applied} reacted · ${job.existing} already reacted · ${job.skipped} messages skipped`,
+    }] });
+  }
+
+  function matchingReaction(message, emoji) {
+    return message.reactions?.find(reaction => emoji.id
+      ? reaction.emoji?.id === emoji.id
+      : !reaction.emoji?.id && typeof reaction.emoji?.name === "string" &&
+        emojiText(reaction.emoji.name) === emojiText(emoji.name));
+  }
+
+  async function reactInChannel(job, channelId) {
+    const limit = 100;
+    let before;
+    let joinExistingOnly = false;
+    while (!job.stopped) {
+      const response = await request(job, "get", `/channels/${channelId}/messages?limit=${limit}${before ? `&before=${before}` : ""}`);
+      if (!response || job.stopped) return;
+      if (response.status === 400 || response.status === 403 || response.status === 404) {
+        job.unavailable += 1;
+        return;
+      }
+      if (!response.ok) throw new Error(`Could not read conversation history (HTTP ${response.status}).`);
+      const messages = response.json();
+      if (!Array.isArray(messages)) throw new Error("Discord returned an unexpected message list.");
+
+      for (const message of messages) {
+        if (job.stopped) return;
+        if (!snowflake(message?.id) || (message.channel_id && message.channel_id !== channelId)) {
+          job.skipped += 1;
+          continue;
+        }
+        const reaction = matchingReaction(message, job.emoji);
+        if (reaction?.me) {
+          job.existing += 1;
+          continue;
+        }
+        if (joinExistingOnly && !reaction) {
+          job.skipped += 1;
+          continue;
+        }
+        const result = await request(job, "put", `/channels/${channelId}/messages/${message.id}/reactions/${job.emoji.path}/@me`);
+        if (!result) return;
+        if (result.ok) {
+          job.applied += 1;
+          showProgress(job);
+          continue;
+        }
+
+        let code;
+        try { code = result.json()?.code; } catch { /* A response may have no body. */ }
+        if (code === 10014) throw new Error("Discord does not recognize this emoji for reactions.");
+        if (code === 50083 || code === 10003 || code === 50001 || (result.status === 403 && reaction)) {
+          job.unavailable += 1;
+          return;
+        }
+        if (result.status === 403) joinExistingOnly = true;
+        else if (result.status !== 400 && result.status !== 404) {
+          throw new Error(`Discord rejected a reaction (HTTP ${result.status}).`);
+        }
+        job.skipped += 1;
+        showProgress(job);
+      }
+
+      if (messages.length < limit) return;
+      const next = messages.at(-1)?.id;
+      if (!snowflake(next) || (before && BigInt(next) >= BigInt(before))) {
+        job.unavailable += 1;
+        return;
+      }
+      before = next;
+    }
+  }
+
+  async function run(job) {
+    try {
+      job.panel = phoenix.ui.showFloatingPanel({
+        title: `Reacting with ${job.emoji.label}`,
+        sections: [],
+        header: [{ type: "button", label: "Stop", onPress: () => { stop(job); showProgress(job, true); } }],
+        onClose: () => stop(job),
+      });
+      showProgress(job, true);
+
+      const guild = `/guilds/${job.guildId}`;
+      const channels = await request(job, "get", `${guild}/channels`);
+      if (job.stopped) return;
+      if (!channels?.ok) throw new Error(`Could not list server channels (HTTP ${channels?.status}).`);
+      const base = channels.json();
+      if (!Array.isArray(base)) throw new Error("Discord returned an unexpected channel list.");
+      const activeThreads = await request(job, "get", `${guild}/threads/active`);
+      if (job.stopped) return;
+      const threads = activeThreads?.ok ? activeThreads.json()?.threads : undefined;
+      if (!Array.isArray(threads)) job.threadsMissing = true;
+
+      const ids = [...new Set(base.concat(threads ?? []).filter(channel =>
+        snowflake(channel?.id) && channelTypes.has(channel.type) && !channel.thread_metadata?.archived &&
+        (!channel.guild_id || channel.guild_id === job.guildId)).map(channel => channel.id))];
+      job.total = ids.length;
+      let next = 0;
+
+      async function worker() {
+        try {
+          while (!job.stopped && next < ids.length) {
+            const id = ids[next++];
+            await reactInChannel(job, id);
+            if (!job.stopped) job.completed += 1;
+            showProgress(job);
+          }
+        } catch (error) {
+          job.error ??= error.message || "A reaction request failed.";
+          stop(job);
+        }
+      }
+
+      await Promise.all(Array.from({ length: Math.min(3, ids.length) }, worker));
+    } catch (error) {
+      job.error ??= error.message || "Could not start reacting.";
+    } finally {
+      if (activeJob === job) activeJob = undefined;
+      job.panel?.close();
+      const status = job.error || (job.stopped ? "Stopped." : "Finished.");
+      const skips = job.unavailable ? ` ${job.unavailable} unavailable conversations.` : "";
+      const threads = job.threadsMissing ? " Discord did not return active threads." : "";
+      phoenix.ui.toast(`${status} ${job.applied} reacted, ${job.existing} already reacted, ${job.skipped} skipped.${skips}${threads}`);
+    }
+  }
+
+  function pickerSections(state) {
+    const sections = [{ type: "text", text: "Choose a reaction for the server’s accessible message history." }];
+    sections.push({
+      type: "buttons",
+      buttons: commonEmoji.map(emoji => ({
+        label: emoji,
+        onPress() {
+          state.emoji = emoji;
+          state.selected = "";
+          drawPicker(state);
+        },
+      })),
+    }, {
+      type: "field",
+      title: "Emoji",
+      description: "Paste a Unicode emoji or a custom Discord emoji.",
+      value: state.emoji,
+      onInput(value) { state.emoji = value; },
+    });
+    if (state.guildEmoji.length) {
+      sections.push({
+        type: "select",
+        title: "Server emoji",
+        value: state.selected,
+        options: [{ label: "Choose a server emoji", value: "" }, ...state.guildEmoji.map(emoji => ({
+          label: `:${emoji.name}:`, value: `${emoji.name}:${emoji.id}`,
+        }))],
+        onChange(value) {
+          state.selected = value;
+          if (value) state.emoji = value;
+          drawPicker(state);
+        },
+      });
+    }
+    sections.push({ type: "buttons", buttons: [{
+      label: "Start reacting",
+      primary: true,
+      onPress() {
+        if (picker !== state || activeJob) return;
+        const emoji = parseEmoji(state.emoji, state.guildEmoji);
+        if (!emoji) {
+          phoenix.ui.toast("Choose or paste one emoji.");
+          return;
+        }
+        closePicker();
+        const job = {
+          guildId: state.guildId, emoji, applied: 0, existing: 0, skipped: 0, unavailable: 0,
+          completed: 0, cooldown: 0, nextRequest: 0, nextReaction: 0, nextUpdate: 0, waiters: new Set(),
+        };
+        activeJob = job;
+        void run(job);
+      },
+    }] });
+    return sections;
+  }
+
+  function drawPicker(state) {
+    if (picker === state) state.panel.update({ sections: pickerSections(state) });
+  }
+
+  async function openPicker(ctx) {
+    const guildId = ctx.guildId ?? ctx.id;
+    if (!snowflake(guildId)) return;
+    if (activeJob) {
+      phoenix.ui.toast("A server reaction job is already running.");
+      return;
+    }
+
+    closePicker();
+    const state = { guildId, emoji: "", selected: "", guildEmoji: [] };
+    state.panel = phoenix.ui.showFloatingPanel({
+      title: "React to server",
+      width: 420,
+      sections: pickerSections(state),
+      onClose() { if (picker === state) picker = undefined; },
+    });
+    picker = state;
+    try {
+      const response = await phoenix.discord.get(`/guilds/${guildId}/emojis`);
+      if (picker !== state || !response.ok) return;
+      const emojis = response.json();
+      if (!Array.isArray(emojis)) return;
+      state.guildEmoji = emojis.filter(emoji => snowflake(emoji?.id) && /^\w{2,32}$/.test(emoji.name) && emoji.available !== false);
+      drawPicker(state);
+    } catch { /* The Unicode and paste controls remain usable. */ }
+  }
+
+  if (typeof phoenix.ui.addMenuAction === "function" && typeof phoenix.ui.showFloatingPanel === "function") {
+    phoenix.ui.addMenuAction({
+      target: "guild",
+      label: "React",
+      children: [{
+        label: "Choose emoji…",
+        onPress(ctx) {
+          void openPicker(ctx).catch(() => phoenix.ui.toast("Could not open the reaction chooser."));
+        },
+      }, {
+        label: "Stop reacting",
+        visible: ctx => Boolean(activeJob && activeJob.guildId === (ctx.guildId ?? ctx.id)),
+        onPress(ctx) {
+          if (activeJob?.guildId === (ctx.guildId ?? ctx.id)) {
+            stop(activeJob);
+            showProgress(activeJob, true);
+          }
+        },
+      }],
+    });
+  } else {
+    phoenix.log.warn("Server React requires Sunbird’s desktop server menu and floating panel APIs.");
+  }
+})();
